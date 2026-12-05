@@ -136,14 +136,18 @@ def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, tod
     for day in selected:
         iso = day.isoformat()
         rows, complete, reason = collect_day(token, user_id, api_get, day)
+        # Resolve remote details before opening the database transaction.
+        prepared = []
+        for oid, order in rows.items():
+            created, payments, units = order_fields(order)
+            if created_day(created) is None or payments is None or units is None:
+                detail, error = api_get(token, "/orders/" + oid)
+                if not error and isinstance(detail, dict) and str(detail.get("id")) == oid:
+                    order = detail
+                    created, payments, units = order_fields(order)
+            prepared.append((oid, order, created, payments, units))
         with banco() as conn:
-            for oid, order in rows.items():
-                created, payments, units = order_fields(order)
-                if created_day(created) is None or payments is None or units is None:
-                    detail, error = api_get(token, "/orders/" + oid)
-                    if not error and isinstance(detail, dict) and str(detail.get("id")) == oid:
-                        order = detail
-                        created, payments, units = order_fields(order)
+            for oid, order, created, payments, units in prepared:
                 execute(conn, """INSERT INTO pedidos
                     (conexao_id, pedido_id, status, total, moeda, fechado_em,
                      atualizado_em, criado_em, pagamentos_json, unidades, vendas_verificado_em,
