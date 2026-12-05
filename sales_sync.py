@@ -73,7 +73,7 @@ def collect_day(token, user_id, api_get, day):
     zone = datetime.timezone(datetime.timedelta(hours=-3))
     lower = datetime.datetime.combine(day, datetime.time(), zone)
     upper = lower + datetime.timedelta(days=1)
-    budget = [80]
+    budget = [320]  # Bounded recovery for high-volume days.
     hour = datetime.timedelta(hours=1)
 
     def read(start, end, depth=0):
@@ -136,14 +136,18 @@ def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, tod
     for day in selected:
         iso = day.isoformat()
         rows, complete, reason = collect_day(token, user_id, api_get, day)
+        # Resolve remote details before opening the database transaction.
+        prepared = []
+        for oid, order in rows.items():
+            created, payments, units = order_fields(order)
+            if created_day(created) is None or payments is None or units is None:
+                detail, error = api_get(token, "/orders/" + oid)
+                if not error and isinstance(detail, dict) and str(detail.get("id")) == oid:
+                    order = detail
+                    created, payments, units = order_fields(order)
+            prepared.append((oid, order, created, payments, units))
         with banco() as conn:
-            for oid, order in rows.items():
-                created, payments, units = order_fields(order)
-                if created_day(created) is None or payments is None or units is None:
-                    detail, error = api_get(token, "/orders/" + oid)
-                    if not error and isinstance(detail, dict) and str(detail.get("id")) == oid:
-                        order = detail
-                        created, payments, units = order_fields(order)
+            for oid, order, created, payments, units in prepared:
                 execute(conn, """INSERT INTO pedidos
                     (conexao_id, pedido_id, status, total, moeda, fechado_em,
                      atualizado_em, criado_em, pagamentos_json, unidades, vendas_verificado_em,
@@ -171,6 +175,18 @@ def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, tod
                         qty, gross = grouped.get(str(iid), (0, 0))
                         grouped[str(iid)] = (qty + item["quantity"], gross + price * item["quantity"])
                     if grouped:
+                        existing = query(conn, """SELECT item_id, quantidade, preco_unitario
+                            FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s""", (cid, oid))
+                        unchanged = len(existing) == len(grouped) and all(
+                            str(row["item_id"]) in grouped
+                            and row["quantidade"] == grouped[str(row["item_id"])][0]
+                            and row["preco_unitario"] is not None
+                            and grouped[str(row["item_id"])][0] != 0
+                            and float(row["preco_unitario"]) == grouped[str(row["item_id"])][1] / grouped[str(row["item_id"])][0]
+                            for row in existing
+                        )
+                        if unchanged:
+                            continue
                         execute(conn, "DELETE FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s", (cid, oid))
                         for iid, (qty, gross) in grouped.items():
                             execute(conn, """INSERT INTO pedidos_itens
