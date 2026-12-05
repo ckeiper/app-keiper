@@ -175,6 +175,16 @@ def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, tod
                         qty, gross = grouped.get(str(iid), (0, 0))
                         grouped[str(iid)] = (qty + item["quantity"], gross + price * item["quantity"])
                     if grouped:
+                        existing = query(conn, """SELECT item_id, quantidade, preco_unitario
+                            FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s""", (cid, oid))
+                        unchanged = len(existing) == len(grouped) and all(
+                            str(row["item_id"]) in grouped
+                            and row["quantidade"] == grouped[str(row["item_id"])][0]
+                            and abs(float(row["preco_unitario"]) - grouped[str(row["item_id"])][1] / grouped[str(row["item_id"])][0]) < 0.00001
+                            for row in existing
+                        )
+                        if unchanged:
+                            continue
                         execute(conn, "DELETE FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s", (cid, oid))
                         for iid, (qty, gross) in grouped.items():
                             execute(conn, """INSERT INTO pedidos_itens
