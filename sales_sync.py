@@ -73,7 +73,7 @@ def collect_day(token, user_id, api_get, day):
     zone = datetime.timezone(datetime.timedelta(hours=-3))
     lower = datetime.datetime.combine(day, datetime.time(), zone)
     upper = lower + datetime.timedelta(days=1)
-    budget = [80]
+    budget = [320]  # Bounded recovery for high-volume days.
     hour = datetime.timedelta(hours=1)
 
     def read(start, end, depth=0):
