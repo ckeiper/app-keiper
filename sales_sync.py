@@ -180,7 +180,9 @@ def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, tod
                         unchanged = len(existing) == len(grouped) and all(
                             str(row["item_id"]) in grouped
                             and row["quantidade"] == grouped[str(row["item_id"])][0]
-                            and abs(float(row["preco_unitario"]) - grouped[str(row["item_id"])][1] / grouped[str(row["item_id"])][0]) < 0.00001
+                            and row["preco_unitario"] is not None
+                            and grouped[str(row["item_id"])][0] != 0
+                            and float(row["preco_unitario"]) == grouped[str(row["item_id"])][1] / grouped[str(row["item_id"])][0]
                             for row in existing
                         )
                         if unchanged:
