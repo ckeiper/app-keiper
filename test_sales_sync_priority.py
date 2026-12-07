@@ -2,7 +2,7 @@ import datetime
 import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
-from sales_sync import select_sync_days, sync_orders
+from sales_sync import collect_day, select_sync_days, sync_orders
 
 class SyncPriorityTests(unittest.TestCase):
     def test_full_sync_reuses_only_recent_complete_coverage_for_today(self):
@@ -32,6 +32,31 @@ class SyncPriorityTests(unittest.TestCase):
                     self.assertTrue(all(
                         today - datetime.timedelta(days=i) in days for i in range(1, 7)
                     ))
+
+
+    def test_high_volume_day_recovers_all_orders(self):
+        day = datetime.date(2026, 11, 16)
+        zone = datetime.timezone(datetime.timedelta(hours=-3))
+        start = datetime.datetime.combine(day, datetime.time(), zone)
+        for count in (1500, 5000):
+            with self.subTest(count=count):
+                orders = [
+                    {"id": i + 1, "date_created": (start + datetime.timedelta(
+                        seconds=i * 86400 // count)).isoformat()}
+                    for i in range(count)
+                ]
+                def api_get(token, path, params):
+                    lower = datetime.datetime.fromisoformat(params["order.date_created.from"])
+                    upper = datetime.datetime.fromisoformat(params["order.date_created.to"])
+                    matches = [o for o in orders if lower <= datetime.datetime.fromisoformat(
+                        o["date_created"]) < upper + datetime.timedelta(hours=1)]
+                    matches.reverse()
+                    offset = params["offset"]
+                    return {"results": matches[offset:offset+50],
+                            "paging": {"total": len(matches)}}, None
+                rows, complete, reason = collect_day("token", 10, api_get, day)
+                self.assertTrue(complete, reason)
+                self.assertEqual(len(rows), count)
 
     def test_recent_days_are_first(self):
         today = datetime.date(2026, 10, 18)
