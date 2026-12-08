@@ -118,6 +118,53 @@ def collect_day(token, user_id, api_get, day):
     return read(lower, upper)
 
 
+def persist_order(conn, query, execute, cid, oid, order, created, payments, units, now, iso):
+    execute(conn, """INSERT INTO pedidos
+        (conexao_id, pedido_id, status, total, moeda, fechado_em,
+         atualizado_em, criado_em, pagamentos_json, unidades, vendas_verificado_em,
+         vendas_dia_coleta)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)
+        ON CONFLICT (conexao_id, pedido_id) DO UPDATE SET
+          status=EXCLUDED.status, total=EXCLUDED.total, moeda=EXCLUDED.moeda,
+          fechado_em=EXCLUDED.fechado_em, atualizado_em=EXCLUDED.atualizado_em,
+          criado_em=EXCLUDED.criado_em, pagamentos_json=EXCLUDED.pagamentos_json,
+          unidades=EXCLUDED.unidades, vendas_verificado_em=EXCLUDED.vendas_verificado_em,
+          vendas_dia_coleta=EXCLUDED.vendas_dia_coleta""",
+        (cid, oid, order.get("status"), order.get("total_amount"),
+         order.get("currency_id"), order.get("date_closed") or created, now,
+         created, json.dumps(payments) if payments is not None else None, units, now, iso))
+    # Refresh every available item, summing variations of the same listing.
+    items = order.get("order_items")
+    if isinstance(items, list) and units is not None:
+        grouped = {}
+        for item in items:
+            iid = (item.get("item") or {}).get("id")
+            price = item.get("unit_price")
+            if not iid or not isinstance(price, (int, float)):
+                grouped = None
+                break
+            qty, gross = grouped.get(str(iid), (0, 0))
+            grouped[str(iid)] = (qty + item["quantity"], gross + price * item["quantity"])
+        if grouped:
+            existing = query(conn, """SELECT item_id, quantidade, preco_unitario
+                FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s""", (cid, oid))
+            unchanged = len(existing) == len(grouped) and all(
+                str(row["item_id"]) in grouped
+                and row["quantidade"] == grouped[str(row["item_id"])][0]
+                and row["preco_unitario"] is not None
+                and grouped[str(row["item_id"])][0] != 0
+                and float(row["preco_unitario"]) == grouped[str(row["item_id"])][1] / grouped[str(row["item_id"])][0]
+                for row in existing
+            )
+            if unchanged:
+                return
+            execute(conn, "DELETE FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s", (cid, oid))
+            for iid, (qty, gross) in grouped.items():
+                execute(conn, """INSERT INTO pedidos_itens
+                    (conexao_id, pedido_id, item_id, quantidade, preco_unitario, atualizado_em)
+                    VALUES (%s,%s,%s,%s,%s,%s)""", (cid, oid, iid, qty, gross / qty, now))
+
+
 def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, today_only=False):
     now = int(time.time())
     today = reporting_today()
@@ -148,50 +195,7 @@ def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, tod
             prepared.append((oid, order, created, payments, units))
         with banco() as conn:
             for oid, order, created, payments, units in prepared:
-                execute(conn, """INSERT INTO pedidos
-                    (conexao_id, pedido_id, status, total, moeda, fechado_em,
-                     atualizado_em, criado_em, pagamentos_json, unidades, vendas_verificado_em,
-                     vendas_dia_coleta)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)
-                    ON CONFLICT (conexao_id, pedido_id) DO UPDATE SET
-                      status=EXCLUDED.status, total=EXCLUDED.total, moeda=EXCLUDED.moeda,
-                      fechado_em=EXCLUDED.fechado_em, atualizado_em=EXCLUDED.atualizado_em,
-                      criado_em=EXCLUDED.criado_em, pagamentos_json=EXCLUDED.pagamentos_json,
-                      unidades=EXCLUDED.unidades, vendas_verificado_em=EXCLUDED.vendas_verificado_em,
-                      vendas_dia_coleta=EXCLUDED.vendas_dia_coleta""",
-                    (cid, oid, order.get("status"), order.get("total_amount"),
-                     order.get("currency_id"), order.get("date_closed") or created, now,
-                     created, json.dumps(payments) if payments is not None else None, units, now, iso))
-                # Refresh every available item, summing variations of the same listing.
-                items = order.get("order_items")
-                if isinstance(items, list) and units is not None:
-                    grouped = {}
-                    for item in items:
-                        iid = (item.get("item") or {}).get("id")
-                        price = item.get("unit_price")
-                        if not iid or not isinstance(price, (int, float)):
-                            grouped = None
-                            break
-                        qty, gross = grouped.get(str(iid), (0, 0))
-                        grouped[str(iid)] = (qty + item["quantity"], gross + price * item["quantity"])
-                    if grouped:
-                        existing = query(conn, """SELECT item_id, quantidade, preco_unitario
-                            FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s""", (cid, oid))
-                        unchanged = len(existing) == len(grouped) and all(
-                            str(row["item_id"]) in grouped
-                            and row["quantidade"] == grouped[str(row["item_id"])][0]
-                            and row["preco_unitario"] is not None
-                            and grouped[str(row["item_id"])][0] != 0
-                            and float(row["preco_unitario"]) == grouped[str(row["item_id"])][1] / grouped[str(row["item_id"])][0]
-                            for row in existing
-                        )
-                        if unchanged:
-                            continue
-                        execute(conn, "DELETE FROM pedidos_itens WHERE conexao_id=%s AND pedido_id=%s", (cid, oid))
-                        for iid, (qty, gross) in grouped.items():
-                            execute(conn, """INSERT INTO pedidos_itens
-                                (conexao_id, pedido_id, item_id, quantidade, preco_unitario, atualizado_em)
-                                VALUES (%s,%s,%s,%s,%s,%s)""", (cid, oid, iid, qty, gross / qty, now))
+                persist_order(conn, query, execute, cid, oid, order, created, payments, units, now, iso)
             if complete:
                 execute(conn, """INSERT INTO vendas_cobertura (conexao_id, dia, atualizado_em)
                     VALUES (%s,%s,%s) ON CONFLICT (conexao_id, dia)
