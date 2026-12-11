@@ -165,6 +165,27 @@ def persist_order(conn, query, execute, cid, oid, order, created, payments, unit
                     VALUES (%s,%s,%s,%s,%s,%s)""", (cid, oid, iid, qty, gross / qty, now))
 
 
+def sync_single_order(cid, token, user_id, oid, banco, query, execute, api_get):
+    """Refresh one verified seller order without claiming daily coverage."""
+    oid = str(oid)
+    if not oid.isascii() or not oid.isdigit() or len(oid) > 24:
+        return False
+    order, error = api_get(token, "/orders/" + oid)
+    if error or not isinstance(order, dict) or str(order.get("id")) != oid:
+        return False
+    seller = order.get("seller")
+    if not isinstance(seller, dict) or str(seller.get("id")) != str(user_id):
+        return False
+    created, payments, units = order_fields(order)
+    day = created_day(created)
+    if day is None or payments is None or units is None:
+        return False
+    with banco() as conn:
+        persist_order(conn, query, execute, cid, oid, order, created,
+                      payments, units, int(time.time()), day.isoformat() if hasattr(day, "isoformat") else day)
+    return True
+
+
 def sync_orders(cid, token, user_id, banco, query, execute, api_get, log, *, today_only=False):
     now = int(time.time())
     today = reporting_today()
