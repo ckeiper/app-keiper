@@ -1,5 +1,6 @@
 """Additive schema and bounded order synchronization, with explicit coverage."""
 import datetime
+from contextlib import closing
 import json
 import time
 from sales_metrics import created_day, order_fields, reporting_today
@@ -180,7 +181,7 @@ def sync_single_order(cid, token, user_id, oid, banco, query, execute, api_get):
     day = created_day(created)
     if day is None or payments is None or units is None:
         return False
-    with banco() as conn:
+    with closing(banco()) as conn, conn:
         persist_order(conn, query, execute, cid, oid, order, created,
                       payments, units, int(time.time()), day.isoformat() if hasattr(day, "isoformat") else day)
     return True
