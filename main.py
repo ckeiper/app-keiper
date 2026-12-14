@@ -37,7 +37,9 @@ from freight_sales_compare import audit_against_sales, render_sales_comparison
 from visual_theme import VISUAL_CSS
 from crm import init_crm_schema, register_crm, HOME_WIDGET
 from page_performance import ranking_query_bounds
-from sales_sync import init_sales_schema, sync_orders
+from sales_sync import init_sales_schema, sync_orders, sync_single_order
+import order_webhooks
+from contextlib import closing
 from overview_store import init_overview_schema
 from sync_runner import run_stages
 from sync_exclusion import store_sync_lock
@@ -683,6 +685,7 @@ def iniciar_banco():
             PRIMARY KEY (conexao_id, pedido_id, item_id)
         )""")
         init_sales_schema(conn, execute)
+        order_webhooks.init_order_queue(conn, execute)
         from promotion_observations import init_schema as init_promotion_readings
         init_promotion_readings(conn, execute)
         from listing_kits import init_schema as init_kit_schema
@@ -5809,6 +5812,67 @@ def executar_atualizacao_bg(cid):
             ATUALIZANDO.discard(cid)
 
 
+def order_webhooks_enabled():
+    return os.getenv("ORDER_WEBHOOK_ENABLED", "").lower() == "true"
+
+
+@app.post("/webhooks/ml/orders")
+def ml_order_notification():
+    if not order_webhooks_enabled():
+        return "", 503
+    secret = os.getenv("ORDER_WEBHOOK_SECRET", "")
+    supplied = request.args.get("key", "")
+    if len(secret) < 32 or not secrets.compare_digest(secret.encode(), supplied.encode()):
+        return "", 403
+    if request.content_length is None or request.content_length > 16384:
+        return "", 413
+    parsed = order_webhooks.parse_notification(request.get_json(silent=True), CLIENT_ID)
+    if not parsed:
+        return "", 400
+    user_id, oid = parsed
+    if int(user_id) > 9223372036854775807:
+        return "", 400
+    with closing(banco()) as conn, conn:
+        rows = consultar(conn, """SELECT id FROM conexoes WHERE user_id=%s
+            AND status='ativa' AND cliente <> %s""", (user_id, "CASAMIX_STORE"))
+        for row in rows:
+            order_webhooks.enqueue(conn, executar, row["id"], oid)
+    return "", 200
+
+
+def job_order_notifications():
+    if not order_webhooks_enabled():
+        return
+    deadline = time.monotonic() + 40
+    for _ in range(30):
+        if time.monotonic() >= deadline:
+            break
+        with closing(banco()) as conn, conn:
+            job = order_webhooks.claim(conn, consultar)
+        if not job:
+            break
+        cid = job["conexao_id"]
+        success = False
+        try:
+            with store_sync_lock(banco, cid) as acquired:
+                if acquired:
+                    with closing(banco()) as conn, conn:
+                        rows = consultar(conn, """SELECT * FROM conexoes WHERE id=%s
+                            AND status='ativa' AND cliente <> %s""", (cid, "CASAMIX_STORE"))
+                    if not rows:
+                        success = True
+                    else:
+                        c = rows[0]
+                        token = token_atual(c)
+                        success = bool(token and sync_single_order(
+                            cid, token, c["user_id"], job["order_id"], banco,
+                            consultar, executar, api_get))
+        except Exception:
+            app.logger.exception("order_notification_failed loja=%s", cid)
+        with closing(banco()) as conn, conn:
+            order_webhooks.finish(conn, executar, job, success)
+
+
 def job_vendas_recentes():
     with banco() as conn:
         lojas = consultar(conn, """SELECT id FROM conexoes
@@ -6299,6 +6363,8 @@ scheduler.add_job(job_visitas_todas_contas, "interval", minutes=30,
 scheduler.add_job(job_refresh, "interval", minutes=30)
 scheduler.add_job(job_fila_persistente, "interval", minutes=1,
                   max_instances=1, coalesce=True)
+scheduler.add_job(job_order_notifications, "interval", minutes=1,
+                  id="order_notifications", max_instances=1, coalesce=True)
 scheduler.add_job(job_vendas_recentes, "interval", minutes=15,
                   next_run_time=datetime.datetime.now() + datetime.timedelta(seconds=30),
                   id="vendas_recentes", max_instances=1, coalesce=True)
