@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from order_webhooks import parse_notification, enqueue, claim, finish
 
 class OrderWebhookTests(unittest.TestCase):
@@ -19,6 +20,7 @@ class OrderWebhookTests(unittest.TestCase):
         calls = []
         def execute(conn, sql, params):
             calls.append((sql, params))
+            return SimpleNamespace(rowcount=1)
         enqueue(None, execute, 1, "2")
         self.assertIn("generation+1", calls[-1][0])
         job = dict(conexao_id=1, order_id="2", generation=3, attempts=1)
@@ -29,10 +31,28 @@ class OrderWebhookTests(unittest.TestCase):
         self.assertEqual(calls[-1][1], (30, 1, "2", 3))
         self.assertIn("attempts>=12", calls[-1][0])
 
+    def test_stale_finish_releases_only_its_own_lease(self):
+        for success in (True, False):
+            with self.subTest(success=success):
+                calls = []
+                def execute(conn, sql, params):
+                    calls.append((sql, params))
+                    return SimpleNamespace(rowcount=0)
+                job = dict(conexao_id=1, order_id="2", generation=3, attempts=1,
+                           lease_until="original lease")
+                finish(None, execute, job, success)
+                self.assertEqual(len(calls), 2)
+                sql, params = calls[-1]
+                self.assertIn("SET lease_until=NULL", sql)
+                self.assertIn("generation>%s", sql)
+                self.assertIn("lease_until=%s", sql)
+                self.assertEqual(params, (1, "2", 3, "original lease"))
+
     def test_claim(self):
         def query(conn, sql):
             self.assertIn("SKIP LOCKED", sql)
             self.assertIn("generation=q.generation+1", sql)
+            self.assertIn("q.lease_until", sql.split("RETURNING", 1)[1])
             return []
         self.assertIsNone(claim(None, query))
 

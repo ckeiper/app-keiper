@@ -41,17 +41,24 @@ def claim(conn, query):
           lease_until=now()+interval '5 minutes', attempts=q.attempts+1,
           generation=q.generation+1
         FROM candidate c WHERE q.conexao_id=c.conexao_id AND q.order_id=c.order_id
-        RETURNING q.conexao_id,q.order_id,q.generation,q.attempts""")
+        RETURNING q.conexao_id,q.order_id,q.generation,q.attempts,q.lease_until""")
     return rows[0] if rows else None
 
 def finish(conn, execute, job, success):
     key = (job["conexao_id"], job["order_id"], job["generation"])
     if success:
-        execute(conn, """DELETE FROM order_notification_queue
+        result = execute(conn, """DELETE FROM order_notification_queue
             WHERE conexao_id=%s AND order_id=%s AND generation=%s""", key)
     else:
         delay = min(3600, 15 * 2 ** min(job["attempts"], 8))
-        execute(conn, """UPDATE order_notification_queue SET lease_until=NULL,
+        result = execute(conn, """UPDATE order_notification_queue SET lease_until=NULL,
             dead=(attempts>=12), available_at=now()+%s*interval '1 second'
             WHERE conexao_id=%s AND order_id=%s AND generation=%s""",
             (delay, *key))
+
+    if result.rowcount == 0:
+        # A fresh notification can advance the generation without taking the
+        # lease. Release only our own lease, never one from a later claimant.
+        execute(conn, """UPDATE order_notification_queue SET lease_until=NULL
+            WHERE conexao_id=%s AND order_id=%s AND generation>%s
+              AND lease_until=%s""", (*key, job["lease_until"]))
