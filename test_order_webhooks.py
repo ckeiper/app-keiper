@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from order_webhooks import parse_notification, enqueue, claim, finish
+from order_webhooks import parse_notification, enqueue, claim, finish, defer_busy_store
 
 class OrderWebhookTests(unittest.TestCase):
     def test_valid(self):
@@ -55,6 +55,27 @@ class OrderWebhookTests(unittest.TestCase):
             self.assertIn("q.lease_until", sql.split("RETURNING", 1)[1])
             return []
         self.assertIsNone(claim(None, query))
+
+    def test_claim_excludes_busy_stores(self):
+        def query(conn, sql, params):
+            self.assertIn("NOT (conexao_id = ANY", sql)
+            self.assertEqual(set(params[0]), {1, 2})
+            return []
+        self.assertIsNone(claim(None, query, {1, 2}))
+
+    def test_busy_deferral_does_not_consume_retry(self):
+        calls = []
+        def execute(conn, sql, params):
+            calls.append((sql, params))
+            return SimpleNamespace(rowcount=0)
+        job = dict(conexao_id=1, order_id="2", generation=3, attempts=12,
+                   lease_until="original lease")
+        defer_busy_store(None, execute, job)
+        self.assertIn("attempts=GREATEST(attempts-1, 0)", calls[0][0])
+        self.assertIn("generation=%s", calls[0][0])
+        self.assertEqual(calls[0][1], (1, "2", 3))
+        self.assertIn("lease_until=%s", calls[1][0])
+        self.assertEqual(calls[1][1], (1, "2", 3, "original lease"))
 
 if __name__ == "__main__":
     unittest.main()

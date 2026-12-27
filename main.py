@@ -5844,18 +5844,23 @@ def job_order_notifications():
     if not order_webhooks_enabled():
         return
     deadline = time.monotonic() + 40
+    busy_stores = set()
     for _ in range(30):
         if time.monotonic() >= deadline:
             break
         with closing(banco()) as conn, conn:
-            job = order_webhooks.claim(conn, consultar)
+            job = order_webhooks.claim(conn, consultar, busy_stores)
         if not job:
             break
         cid = job["conexao_id"]
         success = False
+        deferred = False
         try:
             with store_sync_lock(banco, cid) as acquired:
-                if acquired:
+                if not acquired:
+                    deferred = True
+                    busy_stores.add(cid)
+                else:
                     with closing(banco()) as conn, conn:
                         rows = consultar(conn, """SELECT * FROM conexoes WHERE id=%s
                             AND status='ativa' AND cliente <> %s""", (cid, "CASAMIX_STORE"))
@@ -5870,7 +5875,10 @@ def job_order_notifications():
         except Exception:
             app.logger.exception("order_notification_failed loja=%s", cid)
         with closing(banco()) as conn, conn:
-            order_webhooks.finish(conn, executar, job, success)
+            if deferred:
+                order_webhooks.defer_busy_store(conn, executar, job)
+            else:
+                order_webhooks.finish(conn, executar, job, success)
 
 
 def job_vendas_recentes():
