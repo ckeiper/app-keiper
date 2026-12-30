@@ -35,6 +35,7 @@ jobs:
       - run: python -m unittest -v
         env:
           KEIPER_TEST_DATABASE_URL: postgresql://keiper_test:test_only@localhost:5432/keiper_test
+          ORDER_WEBHOOK_TEST_DSN: postgresql://keiper_test:test_only@localhost:5432/keiper_test
           SECRET_KEY: isolated-test-key
 
       - name: Validate Gunicorn configuration
